@@ -14,6 +14,20 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
+// ================= dpi =================
+#ifndef DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+#define DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 ((HANDLE)-4)
+#endif
+
+static void MakeDpiAware() {
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    if (u) {
+        auto fn = (BOOL(WINAPI*)(HANDLE))GetProcAddress(u, "SetProcessDpiAwarenessContext");
+        if (fn && fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return;
+    }
+    SetProcessDPIAware();
+}
+
 // ================= capture =================
 struct Frame {
     int w = 0, h = 0;
@@ -366,8 +380,11 @@ static void ReboundLogic() {
 
 // ================= ui =================
 static void StartCalib(bool aim) {
+    if (!g_game) return;
+    RECT rc{};
+    GetClientRect(g_game, &rc);
     Frame snap;
-    if (!g_game || !cap.Grab(0, 0, 1920, 1080, snap)) return;
+    if (!cap.Grab(0, 0, rc.right, rc.bottom, snap)) return;
     if (g_freeze) g_freeze->Release();
     g_freeze = MakeTex(snap);
     if (aim) g_aimCalib = true; else g_calib = true;
@@ -387,7 +404,7 @@ static void DrawWatermark() {
 }
 
 static void DrawMenu() {
-    ImGui::SetNextWindowSize({ 400, 480 }, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize({ 440, 520 }, ImGuiCond_FirstUseEver);
     ImGui::Begin("tdunx.lol", nullptr, ImGuiWindowFlags_NoCollapse);
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.72f, 0.82f, 1));
     ImGui::Text("practical basketball");
@@ -411,17 +428,17 @@ static void DrawMenu() {
     ImGui::Checkbox("watermark", &cfg.watermark);
 
     ImGui::Separator();
-    if (ImGui::Button("calibrate meter [F4]", { 180, 0 })) StartCalib(false);
+    if (ImGui::Button("calibrate meter [F4]", { 195, 0 })) StartCalib(false);
     ImGui::SameLine();
-    if (ImGui::Button("calibrate hoop [F5]", { 180, 0 })) StartCalib(true);
+    if (ImGui::Button("calibrate hoop [F5]", { 195, 0 })) StartCalib(true);
 
     ImGui::TextDisabled("meter: %d,%d %dx%d", cfg.mx, cfg.my, cfg.mw, cfg.mh);
     if (cfg.hoopSet) ImGui::TextDisabled("hoop: %d,%d", cfg.hoopX, cfg.hoopY);
 
     ImGui::Separator();
-    if (ImGui::Button("save config", { 180, 0 })) SaveCfg();
+    if (ImGui::Button("save config", { 195, 0 })) SaveCfg();
     ImGui::SameLine();
-    if (ImGui::Button("exit", { 180, 0 })) PostQuitMessage(0);
+    if (ImGui::Button("exit", { 195, 0 })) PostQuitMessage(0);
     ImGui::End();
 }
 
@@ -478,8 +495,12 @@ static void Render() {
     DrawPetals(g_petals, size, dt);
 
     const bool interactive = g_menu || g_calib || g_aimCalib;
-    LONG ex = GetWindowLongW(g_ovl, GWL_EXSTYLE);
-    SetWindowLongW(g_ovl, GWL_EXSTYLE, interactive ? (ex & ~WS_EX_TRANSPARENT) : (ex | WS_EX_TRANSPARENT));
+    static bool wasInteractive = true;
+    if (interactive != wasInteractive) {
+        LONG ex = GetWindowLongW(g_ovl, GWL_EXSTYLE);
+        SetWindowLongW(g_ovl, GWL_EXSTYLE, interactive ? (ex & ~WS_EX_TRANSPARENT) : (ex | WS_EX_TRANSPARENT));
+        wasInteractive = interactive;
+    }
 
     if (GetAsyncKeyState(VK_INSERT) & 1) g_menu = !g_menu;
     if (!g_calib && !g_aimCalib) {
@@ -498,6 +519,7 @@ static void Render() {
     DrawWatermark();
 
     ImGui::Render();
+    if (!g_rtv) { g_swap->Present(1, 0); return; }
     const float clear[4]{ 0, 0, 0, 0 };
     g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
     g_ctx->ClearRenderTargetView(g_rtv, clear);
@@ -507,6 +529,22 @@ static void Render() {
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+
+    if (m == WM_SIZE && g_swap && g_ctx) {
+        const UINT nw = LOWORD(l), nh = HIWORD(l);
+        if (nw && nh) {
+            g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+            if (SUCCEEDED(g_swap->ResizeBuffers(0, nw, nh, DXGI_FORMAT_UNKNOWN, 0))) {
+                ID3D11Texture2D* back = nullptr;
+                if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back)) && back) {
+                    g_dev->CreateRenderTargetView(back, nullptr, &g_rtv);
+                    back->Release();
+                }
+            }
+        }
+    }
+
     if (g_menu && ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return true;
     return DefWindowProcW(h, m, w, l);
 }
@@ -524,12 +562,15 @@ static bool InitD3D() {
         nullptr, 0, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, nullptr, &g_ctx))) return false;
     ID3D11Texture2D* back = nullptr;
     g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    if (!back) return false;
     g_dev->CreateRenderTargetView(back, nullptr, &g_rtv);
     back->Release();
     return true;
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    MakeDpiAware();
+
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
@@ -547,7 +588,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    if (!io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 18.0f)) {
+        io.Fonts->AddFontDefault();
+        io.FontGlobalScale = 1.6f;
+    }
+
     ApplySakura();
     ImGui_ImplWin32_Init(g_ovl);
     ImGui_ImplDX11_Init(g_dev, g_ctx);
